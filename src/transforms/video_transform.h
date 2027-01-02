@@ -87,6 +87,8 @@ private:
 
     PictureFormat Describe(const AVFrame& frame) const;
     bool NeedsNewType(const PictureFormat& actual) const;
+    bool NeedsEightBitPhoto(const PictureFormat& pictures) const noexcept;
+    AVColorSpace PhotoMatrixFrom(const OutputFormat& format) const noexcept;
     wil::com_ptr<IMFMediaType> CreateOutputType(const OutputFormat& format) const;
     std::vector<OutputFormat> FormatsFor(const PictureFormat& pictures) const;
     std::vector<OutputFormat> AvailableFormats() const;

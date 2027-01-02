@@ -445,8 +445,9 @@ void FrameWriter::ConvertPicture(const AVFrame& original, uint8_t* const planes[
     };
     if (!isRgb(source->format))
     {
-        // The target has the same matrix, so it does not matter which one it is. swscale does not know all of them.
-        source->colorspace = AVCOL_SPC_BT709;
+        // A layout change uses the same matrix on both sides. Only the explicit NV12 photo correction
+        // needs the actual source matrix; its destination is BT.709.
+        source->colorspace = keepsMatrix ? AVCOL_SPC_BT709 : m_matrix;
     }
     if (isRgb(source->format) && !isRgb(target->format))
     {
@@ -455,12 +456,8 @@ void FrameWriter::ConvertPicture(const AVFrame& original, uint8_t* const planes[
     }
     else
     {
-        target->colorspace = source->colorspace;
+        target->colorspace = keepsMatrix ? source->colorspace : AVCOL_SPC_BT709;
         target->color_range = source->color_range;
-        if (!keepsMatrix && !isRgb(source->format))
-        {
-            source->colorspace = m_matrix;
-        }
     }
     if (source->chroma_location == AVCHROMA_LOC_UNSPECIFIED)
     {

@@ -114,13 +114,6 @@ bool PlayerKnowsAllColors() noexcept
     return WindowsBuild() >= 26100;
 }
 
-// The video processor of Windows 10 fails with 10 bits in the colours of BT.709 or sRGB when it runs in software. The
-// extension of Microsoft for HEIF needs it for every photo it gets in P010. Seen with build 19045.
-bool ExtensionKnowsDeepColor(const ColorDescription& color) noexcept
-{
-    return WindowsBuild() >= 22000 || IsHdr(color) || color.primaries == AVCOL_PRI_BT2020;
-}
-
 // Whether the extension uses the matrix of BT.709 for a photo in NV12 although the file names another one. It does so
 // with a picture in one piece, but not with the tiles that phones divide their photos into. Nothing but the size tells
 // them apart: 512 pixels in both directions are usual.
@@ -242,6 +235,36 @@ void VideoTransform::EndStream()
     m_selected.reset();
 }
 
+// The software video processor used by HEIF Image Extensions on Windows 10 fails on many SDR photos in P010.
+// Missing frame rate alone is not a reason to reduce the depth of other codecs. An HDR indication may arrive
+// only in the bitstream, at the first picture, rather than in the type supplied by the source.
+bool VideoTransform::NeedsEightBitPhoto(const PictureFormat& pictures) const noexcept
+{
+    if (m_device || !m_stream.IsStillImage() || !m_stream.codec ||
+        (m_stream.codec->avCodecId != AV_CODEC_ID_HEVC && m_stream.codec->avCodecId != AV_CODEC_ID_AV1))
+    {
+        return false;
+    }
+    const auto keepDepth = [](const ColorDescription& color) {
+        return IsHdr(color) || color.primaries == AVCOL_PRI_BT2020;
+    };
+    const DWORD build = WindowsBuild();
+    return build != 0 && build < 22000 && !keepDepth(m_stream.color) && !keepDepth(pictures.color);
+}
+
+// One decision for both the advertised matrix and the pixels. Planar and packed YUV clients do not share
+// the HEIF extension's NV12 assumption. RGB sources already go through the normal BT.709 conversion.
+AVColorSpace VideoTransform::PhotoMatrixFrom(const OutputFormat& format) const noexcept
+{
+    if (format.subtype != MFVideoFormat_NV12 || IsRgb(m_announced.pixelFormat) || !NeedsEightBitPhoto(m_announced) ||
+        !ExtensionMistakesMatrix(m_stream.color, m_announced.width, m_announced.height))
+    {
+        return AVCOL_SPC_UNSPECIFIED;
+    }
+    const AVColorSpace actual = m_announced.color.matrix;
+    return actual == AVCOL_SPC_BT709 ? AVCOL_SPC_UNSPECIFIED : actual;
+}
+
 std::vector<OutputFormat> VideoTransform::FormatsFor(const PictureFormat& pictures) const
 {
     std::vector<OutputFormat> formats = OutputFormatsFor(pictures.pixelFormat, m_textureFormats);
@@ -254,15 +277,15 @@ std::vector<OutputFormat> VideoTransform::FormatsFor(const PictureFormat& pictur
     }
     if (m_stream.IsStillImage() && layout)
     {
-        // The extension of Microsoft for HEIF takes the first one. But in P010 it refuses photos without colour. And in
-        // NV12 it uses the matrix of BT.709 when the primaries are those of BT.709 or sRGB, whatever the file says.
-        // Where it fails with P010, there is only NV12, and ConfigureWriter() makes up for the matrix.
+        // Some releases of HEIF Image Extensions select P010 even when it is not first. Reordering alone
+        // cannot prevent that choice on Windows 10. Keep the other 8-bit formats for other clients.
         const ColorDescription& color = m_stream.color;
-        if (!ExtensionKnowsDeepColor(color))
+        const bool eightBit = NeedsEightBitPhoto(pictures);
+        if (eightBit)
         {
             std::erase_if(formats, [](const OutputFormat& format) { return DepthOf(format.pixelFormat) > 8; });
         }
-        const bool isMixed = ExtensionKnowsDeepColor(color) && color.primaries == AVCOL_PRI_BT709 &&
+        const bool isMixed = !eightBit && color.primaries == AVCOL_PRI_BT709 &&
                              color.transfer != AVCOL_TRC_UNSPECIFIED && color.matrix != AVCOL_SPC_BT709 &&
                              color.matrix != AVCOL_SPC_UNSPECIFIED;
         const GUID best = layout->nb_components == 1 ? MFVideoFormat_NV12
@@ -340,6 +363,10 @@ wil::com_ptr<IMFMediaType> VideoTransform::CreateOutputType(const OutputFormat& 
         color.matrix = toYuv ? AVCOL_SPC_BT709 : AVCOL_SPC_UNSPECIFIED;
         color.range = toYuv ? AVCOL_RANGE_MPEG : AVCOL_RANGE_JPEG;
     }
+    else if (PhotoMatrixFrom(format) != AVCOL_SPC_UNSPECIFIED)
+    {
+        color.matrix = AVCOL_SPC_BT709;
+    }
     else if (!m_stream.IsStillImage())
     {
         color = color.WithUsualMatrix(m_announced.width, m_announced.height);
@@ -370,10 +397,7 @@ void VideoTransform::SelectOutputType(size_t index, IMFMediaType* type)
 void VideoTransform::ConfigureWriter()
 {
     m_writer.SetFormat(*m_selected, m_announced.width, m_announced.height, OutputStreamAttributes());
-    const ColorDescription& color = m_stream.color;
-    const bool isMistaken = m_stream.IsStillImage() && !ExtensionKnowsDeepColor(color) &&
-                            ExtensionMistakesMatrix(color, m_announced.width, m_announced.height);
-    m_writer.ConvertMatrixFrom(isMistaken ? color.matrix : AVCOL_SPC_UNSPECIFIED);
+    m_writer.ConvertMatrixFrom(PhotoMatrixFrom(*m_selected));
 }
 
 void VideoTransform::Decode(IMFSample* sample)

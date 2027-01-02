@@ -948,11 +948,8 @@ TEST(VideoTransform, OffersPhotosAsMicrosoftNeedsThem)
 // In NV12, the extension takes the matrix of BT.709 for photos in one piece, whatever the file says.
 TEST(VideoTransform, CorrectsTheMatrixOfPhotos)
 {
-    if (WindowsBuild() >= 22000)
-    {
-        GTEST_SKIP() << "photos are delivered in P010";
-    }
-    const auto contentsFor = [](bool isPhoto, MFVideoPrimaries primaries, MFVideoTransferMatrix matrix) {
+    const auto contentsFor = [](bool isPhoto, MFVideoPrimaries primaries, MFVideoTransferMatrix matrix,
+                                const GUID& subtype = MFVideoFormat_NV12) {
         const auto stream = ReadCompressed(OpenReader(MediaPath("hevc-main.mp4")).get(), kFirstVideo);
         if (isPhoto)
         {
@@ -961,21 +958,84 @@ TEST(VideoTransform, CorrectsTheMatrixOfPhotos)
         EXPECT_HRESULT_SUCCEEDED(stream.type->SetUINT32(MF_MT_VIDEO_PRIMARIES, primaries));
         EXPECT_HRESULT_SUCCEEDED(stream.type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_sRGB));
         EXPECT_HRESULT_SUCCEEDED(stream.type->SetUINT32(MF_MT_YUV_MATRIX, matrix));
-        TransformRunner runner(CreateVideoDecoder(), stream.type.get(), MFVideoFormat_NV12);
+        TransformRunner runner(CreateVideoDecoder(), stream.type.get(), subtype);
         runner.Send(stream.samples.front().get());
         runner.Drain();
+        wil::com_ptr<IMFMediaType> type;
+        THROW_IF_FAILED(runner.Transform()->GetOutputCurrentType(0, &type));
+        const bool converted = isPhoto && WindowsBuild() < 22000 && subtype == MFVideoFormat_NV12 &&
+                               (primaries == MFVideoPrimaries_BT709 || primaries == MFVideoPrimaries_Unknown) &&
+                               matrix == MFVideoTransferMatrix_BT601;
+        EXPECT_EQ(MFGetAttributeUINT32(type.get(), MF_MT_YUV_MATRIX, MFVideoTransferMatrix_Unknown),
+                  static_cast<UINT32>(converted ? MFVideoTransferMatrix_BT709 : matrix));
         return Contents(runner.samples.at(0).get());
     };
     const auto film = contentsFor(false, MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT601);
-    EXPECT_NE(contentsFor(true, MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT601), film);
-    EXPECT_NE(contentsFor(true, MFVideoPrimaries_Unknown, MFVideoTransferMatrix_BT601), film);
+    for (const auto primaries : {MFVideoPrimaries_BT709, MFVideoPrimaries_Unknown})
+    {
+        const auto photo = contentsFor(true, primaries, MFVideoTransferMatrix_BT601);
+        EXPECT_EQ(photo != film, WindowsBuild() < 22000);
+    }
+    EXPECT_EQ(contentsFor(true, MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT601, MFVideoFormat_I420),
+              contentsFor(false, MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT601, MFVideoFormat_I420));
     EXPECT_EQ(contentsFor(true, MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT709), film);
     EXPECT_EQ(contentsFor(true, MFVideoPrimaries_DCI_P3, MFVideoTransferMatrix_BT601), film);
     constexpr auto kDisplayP3 = static_cast<MFVideoPrimaries>(13);
     EXPECT_EQ(contentsFor(true, kDisplayP3, MFVideoTransferMatrix_BT601), film);
 }
 
+// Neither the older HEIF extension nor the media type necessarily says that the picture is HDR.
+TEST(VideoTransform, KeepsTenBitsWhenOnlyThePictureSaysHdr)
+{
+    const CompressedStream stream = AsFromBrowsers("hevc-main10-hdr.mp4");
+    ASSERT_HRESULT_SUCCEEDED(stream.type->DeleteItem(MF_MT_FRAME_RATE));
+    TransformRunner runner(CreateVideoDecoder(), stream.type.get());
+    runner.Send(stream.samples.front().get());
+    runner.Drain();
+    ASSERT_EQ(runner.samples.size(), 1u);
+    EXPECT_EQ(std::ranges::count(OfferedSubtypes(runner.Transform()), MFVideoFormat_P010), 1);
+    wil::com_ptr<IMFMediaType> type;
+    ASSERT_HRESULT_SUCCEEDED(runner.Transform()->GetOutputCurrentType(0, &type));
+    EXPECT_EQ(MFGetAttributeUINT32(type.get(), MF_MT_VIDEO_PRIMARIES, 0), static_cast<UINT32>(MFVideoPrimaries_BT2020));
+}
+
+TEST(VideoTransform, SeparatesHeifPhotoTypesFromOtherStreamsWithoutAFrameRate)
+{
+    for (const auto& subtype : {MFVideoFormat_AV1, MFVideoFormat_HEVC, MFVideoFormat_H264})
+    {
+        const auto type = MakeType(MFMediaType_Video, subtype);
+        ASSERT_HRESULT_SUCCEEDED(MFSetAttributeSize(type.get(), MF_MT_FRAME_SIZE, 800, 600));
+        ASSERT_HRESULT_SUCCEEDED(type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709));
+        ASSERT_HRESULT_SUCCEEDED(type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_sRGB));
+        ASSERT_HRESULT_SUCCEEDED(type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601));
+        const auto matrixFor = [&] {
+            TransformRunner runner(CreateVideoDecoder(), type.get(), MFVideoFormat_NV12);
+            wil::com_ptr<IMFMediaType> selected;
+            THROW_IF_FAILED(runner.Transform()->GetOutputCurrentType(0, &selected));
+            return MFGetAttributeUINT32(selected.get(), MF_MT_YUV_MATRIX, MFVideoTransferMatrix_Unknown);
+        };
+        const bool correct = WindowsBuild() < 22000 && subtype != MFVideoFormat_H264;
+        EXPECT_EQ(matrixFor(),
+                  static_cast<UINT32>(correct ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601));
+        // Preserve the existing heuristic for likely tiles, without extending it to all square pictures.
+        ASSERT_HRESULT_SUCCEEDED(MFSetAttributeSize(type.get(), MF_MT_FRAME_SIZE, 512, 512));
+        EXPECT_EQ(matrixFor(), static_cast<UINT32>(MFVideoTransferMatrix_BT601));
+        ASSERT_HRESULT_SUCCEEDED(MFSetAttributeSize(type.get(), MF_MT_FRAME_SIZE, 600, 600));
+        EXPECT_EQ(matrixFor(),
+                  static_cast<UINT32>(correct ? MFVideoTransferMatrix_BT709 : MFVideoTransferMatrix_BT601));
+    }
+}
+
 // --- Colours --------------------------------------------------------------------------------------------------------
+
+TEST(Color, DistinguishesDisplayP3FromCinemaP3OnInput)
+{
+    const auto type = MakeType(MFMediaType_Video, MFVideoFormat_NV12);
+    ASSERT_HRESULT_SUCCEEDED(type->SetUINT32(MF_MT_VIDEO_PRIMARIES, 13)); // MFVideoPrimaries_Display_P3 on newer SDKs
+    EXPECT_EQ(lc::ReadColor(type.get()).primaries, AVCOL_PRI_SMPTE432);
+    ASSERT_HRESULT_SUCCEEDED(type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_DCI_P3));
+    EXPECT_EQ(lc::ReadColor(type.get()).primaries, AVCOL_PRI_SMPTE431);
+}
 
 // The players of Windows look at the primaries to find out which matrix the pictures were made with.
 TEST(Color, HasPrimariesThatFitTheMatrix)

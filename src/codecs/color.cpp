@@ -14,7 +14,7 @@ struct Pair
     uint32_t mf;
 };
 
-// Display P3, which the extension of Microsoft for HEIF uses. The headers of the SDK do not have it yet.
+// MFVideoPrimaries_Display_P3 (SMPTE EG 432-1). Older SDK headers do not declare the name.
 constexpr auto kDisplayP3 = static_cast<MFVideoPrimaries>(13);
 
 // In each table the first row with a value wins, in both directions.
